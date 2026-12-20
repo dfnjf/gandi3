@@ -37,3 +37,31 @@ test('does not mistake lowercase or partial tokens for error codes', () => {
     assert.equal(desktopCliErrorCode('e_origin'), 'E_NO_DEVICE_HUB');
     assert.equal(desktopCliErrorCode('ORIGIN'), 'E_NO_DEVICE_HUB');
 });
+
+// ---- 端到端链路：hub 返回 E_ORIGIN → 桌面桥接提取 → 编辑器显示专门提示 ----
+const repoRoot = path.resolve(desktopDir, '..', '..');
+const hostSrc = fs.readFileSync(path.join(desktopDir, 'src/hostBootstrap.ts'), 'utf8');
+const editorSrc = fs.readFileSync(path.join(repoRoot, 'packages/editor/src/agent/localMcp.ts'), 'utf8');
+const enJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'packages/editor/src/i18n/locales/en.json'), 'utf8'));
+
+test('desktop bridge maps a real E_ORIGIN message to the E_ORIGIN code (regression)', () => {
+    // 这是网页授权流程里 hub 真实返回的报文（device-hub.mjs browserOrigin）。
+    const rustMessage = 'E_ORIGIN: An exact trusted editor Origin is required';
+    const code = desktopCliErrorCode(rustMessage);
+    assert.equal(code, 'E_ORIGIN');
+    // 修复前这里会被压成 E_NO_DEVICE_HUB：确认旧的一刀切写法已经不在。
+    assert.equal(hostSrc.includes("message.includes('E_DEVICE_AUTH_REQUIRED') ? 'E_DEVICE_AUTH_REQUIRED' : 'E_NO_DEVICE_HUB'"), false);
+    assert.ok(hostSrc.includes('desktopCliErrorCode(message)'));
+});
+
+test('editor shows a dedicated origin-rejected message, not the generic network one', () => {
+    // 三处错误映射都要识别 E_ORIGIN。
+    const originBranches = editorSrc.match(/failure\??\.code === 'E_ORIGIN' \? ORIGIN_REJECTED/g) ?? [];
+    assert.equal(originBranches.length, 3, `expected 3 E_ORIGIN mappings, got ${originBranches.length}`);
+    // 专门文案必须存在且有英文翻译，否则用户/国际化都会露馅。
+    const zh = 'CLI 拒绝了当前编辑器来源，请检查可信来源设置后重试';
+    assert.ok(editorSrc.includes(`tm('${zh}')`));
+    assert.ok(enJson[zh], `missing en translation for ${zh}`);
+    // 并且这条文案绝不能和误导性的通用文案混为一谈。
+    assert.notEqual(enJson[zh], enJson['无法连接 CLI，请检查本机服务或浏览器网络权限']);
+});
