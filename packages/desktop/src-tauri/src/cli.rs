@@ -420,10 +420,7 @@ pub fn ensure_cli_shim(app: &AppHandle, _force: bool) -> Result<CliShimStatus, S
     })
 }
 
-fn start_bundled_hub_if_needed(app: &AppHandle) -> Result<(), String> {
-    if http_loopback_json("GET", "/info", None, None).is_ok() {
-        return Ok(());
-    }
+fn launch_bundled_hub(app: &AppHandle) -> Result<(), String> {
     let entry = resolve_cli_entry(app)
         .ok_or_else(|| "E_NO_DEVICE_HUB: bundled CLI entry not found".to_string())?;
     let entry_str = entry.to_string_lossy().to_string();
@@ -436,6 +433,51 @@ fn start_bundled_hub_if_needed(app: &AppHandle) -> Result<(), String> {
         return Err("E_NO_DEVICE_HUB: bundled CLI hub failed to start".to_string());
     }
     Ok(())
+}
+
+fn start_bundled_hub_if_needed(app: &AppHandle) -> Result<(), String> {
+    if http_loopback_json("GET", "/info", None, None).is_ok() {
+        return Ok(());
+    }
+    launch_bundled_hub(app)
+}
+
+/**
+ * 17396 上可能已有另一个版本的 CLI 起的 hub（例如网页版用的全局 @kukemc/gandi-cli）。
+ * 它同样会应答 /info，但没有 /desktop/connect 路由（返回 404 E_ROUTE），于是桌面版
+ * 点「连接 CLI」必然失败。这里先礼貌地停掉它，再用桌面版内置的 CLI 起一个兼容的 hub。
+ */
+fn stop_running_hub() {
+    if let Ok(code) = pairing_code() {
+        // service/stop 要求空 body；http_loopback_json 传 Some({}) 会带 "{}"，被拒。
+        // 这里走原始 TCP，发一个真正的空 body 请求。
+        let port = hub_port();
+        if let Ok(mut stream) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(800),
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let req = format!(
+                "POST /service/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+        }
+    }
+}
+
+/// 停掉不兼容的旧 hub，然后用内置 CLI 重启一个支持桌面通道的 hub。
+fn replace_hub_with_bundled_cli(app: &AppHandle) -> Result<(), String> {
+    stop_running_hub();
+    // 等端口释放（service/stop 是异步关闭，留一点时间给 OS 回收监听 socket）。
+    thread::sleep(Duration::from_millis(400));
+    launch_bundled_hub(app)
+}
+
+/// 发起一次桌面连接请求，返回 (status, 响应 JSON)。
+fn post_desktop_connect(code: &str, body: &Value) -> Result<(u16, Value), String> {
+    http_loopback_json("POST", "/desktop/connect", Some(code), Some(body))
 }
 
 pub fn connect_desktop(
@@ -467,14 +509,38 @@ pub fn connect_desktop(
         }
     }
 
-    let (status, resp) = http_loopback_json("POST", "/desktop/connect", Some(&code), Some(&body))?;
-    if status != 200 || resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err_code = resp
+    let (status, resp) = post_desktop_connect(&code, &body)?;
+    let err_code = resp
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // 17396 上可能是另一个版本的 hub（如网页版用的全局 CLI）：它应答 /info，
+    // 但没有 /desktop/connect 路由，返回 404 E_ROUTE。停掉它、用内置 CLI 重启后重试一次。
+    if err_code == "E_ROUTE" {
+        let _ = replace_hub_with_bundled_cli(app);
+        let (status2, resp2) = post_desktop_connect(&code, &body)?;
+        let err2 = resp2
             .get("error")
             .and_then(|e| e.get("code"))
             .and_then(Value::as_str)
-            .unwrap_or("E_DEVICE_RESPONSE");
-        return Err(err_code.to_string());
+            .unwrap_or("")
+            .to_string();
+        if status2 == 200 && resp2.get("ok").and_then(Value::as_bool) == Some(true) {
+            let mut result = resp2
+                .get("result")
+                .cloned()
+                .ok_or_else(|| "E_DEVICE_RESPONSE".to_string())?;
+            result["capabilities"] = json!(CAPABILITIES);
+            return Ok(result);
+        }
+        return Err(if err2.is_empty() { "E_DEVICE_RESPONSE".to_string() } else { err2 });
+    }
+
+    if status != 200 || resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(if err_code.is_empty() { "E_DEVICE_RESPONSE".to_string() } else { err_code });
     }
 
     let mut result = resp
