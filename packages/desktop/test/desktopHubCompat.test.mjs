@@ -44,3 +44,27 @@ test('launch_bundled_hub is shared by both the initial start and the retry path'
     assert.equal((rustSrc.match(/fn launch_bundled_hub\(/g) ?? []).length, 1);
     assert.ok(rustSrc.includes('launch_bundled_hub(app)'));
 });
+
+test('pairing_code is matched as Option (Some), not Result (Ok)', () => {
+    // pairing_code() -> Option<String>；用 Ok(code) 匹配是 E0308 编译错误。
+    assert.ok(!/\bOk\(code\)\s*=\s*pairing_code\(\)/.test(rustSrc),
+        'must not match pairing_code() with Ok(...) — it returns Option');
+    assert.ok(/Some\(code\)\s*=\s*pairing_code\(\)/.test(rustSrc),
+        'must match pairing_code() with Some(...)');
+});
+
+test('hub replacement errors are propagated, not swallowed', () => {
+    // 替换 hub 失败必须显式返回，不能 let _ = 吞掉后盲重试。
+    assert.ok(!/let _ = replace_hub_with_bundled_cli\(app\)/.test(rustSrc),
+        'must not swallow replace_hub_with_bundled_cli errors');
+    assert.ok(/replace_hub_with_bundled_cli\(app\)\?/.test(rustSrc),
+        'must propagate replace_hub_with_bundled_cli errors with ?');
+});
+
+test('port release is polled with a timeout, not a fixed sleep', () => {
+    assert.ok(rustSrc.includes('fn wait_for_port_release('), 'must have a port-release polling helper');
+    assert.ok(rustSrc.includes('wait_for_port_release(hub_port()'), 'replace path must poll port release');
+    assert.ok(!/thread::sleep\(Duration::from_millis\(400\)\)/.test(rustSrc),
+        'must not use the old fixed 400ms sleep');
+    assert.ok(rustSrc.includes('Instant::now()'), 'polling must use a deadline for timeout');
+});

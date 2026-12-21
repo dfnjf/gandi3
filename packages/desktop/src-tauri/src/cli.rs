@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
 
 #[cfg(windows)]
@@ -448,7 +448,7 @@ fn start_bundled_hub_if_needed(app: &AppHandle) -> Result<(), String> {
  * 点「连接 CLI」必然失败。这里先礼貌地停掉它，再用桌面版内置的 CLI 起一个兼容的 hub。
  */
 fn stop_running_hub() {
-    if let Ok(code) = pairing_code() {
+    if let Some(code) = pairing_code() {
         // service/stop 要求空 body；http_loopback_json 传 Some({}) 会带 "{}"，被拒。
         // 这里走原始 TCP，发一个真正的空 body 请求。
         let port = hub_port();
@@ -467,11 +467,35 @@ fn stop_running_hub() {
     }
 }
 
+/// service/stop 是异步关闭：旧 hub 进程退出后监听 socket 才会释放。
+/// 轮询探测端口，连不上即视为已释放；超过 timeout 仍未释放则返回 Err。
+/// 比固定 sleep 更可靠：既不会因关闭太快而浪费等待，也不会因关闭太慢而抢端口失败。
+fn wait_for_port_release(port: u16, timeout: Duration) -> Result<(), String> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|e| format!("invalid hub address: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // 能连上说明旧 hub 仍在监听；连接被拒（或超时）说明端口已释放。
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "E_NO_DEVICE_HUB: hub port {port} did not release within {}ms",
+                timeout.as_millis()
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// 停掉不兼容的旧 hub，然后用内置 CLI 重启一个支持桌面通道的 hub。
 fn replace_hub_with_bundled_cli(app: &AppHandle) -> Result<(), String> {
     stop_running_hub();
-    // 等端口释放（service/stop 是异步关闭，留一点时间给 OS 回收监听 socket）。
-    thread::sleep(Duration::from_millis(400));
+    // 轮询等待端口真正释放（最多 8 秒），取代原来的固定 400ms 等待。
+    // 实测 hub 进程退出 + OS 回收监听 socket 约需 2~7 秒，5 秒偏紧会误报。
+    wait_for_port_release(hub_port(), Duration::from_secs(8))?;
     launch_bundled_hub(app)
 }
 
@@ -520,7 +544,9 @@ pub fn connect_desktop(
     // 17396 上可能是另一个版本的 hub（如网页版用的全局 CLI）：它应答 /info，
     // 但没有 /desktop/connect 路由，返回 404 E_ROUTE。停掉它、用内置 CLI 重启后重试一次。
     if err_code == "E_ROUTE" {
-        let _ = replace_hub_with_bundled_cli(app);
+        // 替换 hub 失败（如端口迟迟不释放、内置 CLI 启动失败）必须显式返回，
+        // 不能吞掉后用旧 code 盲重试——那样只会再次撞上不兼容 hub，报错仍被误判。
+        replace_hub_with_bundled_cli(app)?;
         let (status2, resp2) = post_desktop_connect(&code, &body)?;
         let err2 = resp2
             .get("error")
